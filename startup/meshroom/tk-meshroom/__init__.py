@@ -30,6 +30,8 @@ import os
 import sys
 import traceback
 
+import meshroom
+
 
 def start_toolkit():
     try:
@@ -94,8 +96,9 @@ def start_toolkit():
         return
 
 
-from PySide6 import QtCore
+if getattr(meshroom, "ui", None):
+    from PySide6 import QtCore
 
-# Execute when the Qt event loop is ready
-# Fire up Toolkit and the environment engine when there's time.
-QtCore.QTimer.singleShot(0, start_toolkit)
+    # Execute when the Qt event loop is ready
+    # Fire up Toolkit and the environment engine when there's time.
+    QtCore.QTimer.singleShot(0, start_toolkit)
