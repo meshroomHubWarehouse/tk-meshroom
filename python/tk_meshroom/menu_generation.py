@@ -24,97 +24,13 @@
 #
 # Your use of the Shotgun Pipeline Toolkit is governed by the applicable
 # license agreement between you and Autodesk / Shotgun.
-#
 
 import os
 import sys
 import sgtk
-import meshroom
 
 from typing import Callable, Optional
-from tank.platform.qt6 import QtQuick, QtWidgets, QtCore, QtGui
-
-
-class FPTRPersistentMenuBar(QtWidgets.QWidget):
-    """Uggly hack to create a menu in top of Meshroom QML UI.
-    It should be refacto to something more clear.
-    """
-
-    def __init__(self, menu_name, x_pos, y_pos, parent=None):
-        super(FPTRPersistentMenuBar, self).__init__(parent)
-
-        self._x = x_pos
-        self._y = y_pos
-
-        # Configure widget
-        self.setWindowFlags(
-            QtCore.Qt.FramelessWindowHint
-            | QtCore.Qt.WindowStaysOnTopHint
-            | QtCore.Qt.Tool
-        )
-        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
-
-        # Create menubar
-        menubar = QtWidgets.QMenuBar(self)
-        self._fptr_menu = menubar.addMenu(menu_name)
-        self.resize(menubar.sizeHint())
-
-        self.move(x_pos, y_pos + 55)
-
-        # Hide/Show and Move menu according to the main app
-        app = QtWidgets.QApplication.instance()
-        app.focusWindowChanged.connect(self._on_focus_window_changed)
-
-        # Hide/Show menu according to the page inside Meshroom (Application.qml or Homepage.qml)
-        root = app.engine.rootObjects()[0]
-        stackview_obj = None
-        for child in root.findChildren(QtCore.QObject):
-            if "StackView" in child.metaObject().className():
-                stackview_obj = child
-                break
-
-        if stackview_obj:
-            stackview_obj.currentItemChanged.connect(
-                self._on_stackview_current_item_changed
-            )
-
-    @property
-    def menu(self) -> QtWidgets.QMenu:
-        return self._fptr_menu
-
-    @property
-    def original_x(self) -> int:
-        return self._x
-
-    @property
-    def original_y(self) -> int:
-        return self._y
-
-    def _on_focus_window_changed(self, focus_window):
-        if not focus_window:
-            # We lost focus, hide menu
-            self.hide()
-            return
-
-        if not isinstance(focus_window, QtQuick.QQuickWindow):
-            # It is not the main window, nothing to do
-            return
-
-        if not meshroom.ui.uiInstance.activeProject.active:
-            # We are not in the Application.qml but Homepage.qml
-            return
-
-        self.show()
-
-        # It is the main window, we need to move the menu to the right position
-        self.move(self._x + focus_window.x(), self._y + focus_window.y())
-
-    def _on_stackview_current_item_changed(self):
-        # TODO should check on which page we are ?
-        if self.isVisible():
-            self.hide()
-        else:
-            self.show()
+from tank.platform.qt6 import QtWidgets, QtCore, QtQml, QtQuick
 
 
 class MenuGenerator(object):
@@ -125,32 +41,27 @@ class MenuGenerator(object):
     def __init__(self, engine, menu_name):
         self._engine = engine
         self._menu_name = menu_name
+        self._menu_tree = {}
 
         app = QtWidgets.QApplication.instance()
-        self._meshroom_main_window = app.engine.rootObjects()[0]
+        root = app.engine.rootObjects()[0]
 
-        menubar = None
-        for child in self._meshroom_main_window.findChildren(QtCore.QObject):
-            if "MenuBar" in child.metaObject().className():
-                menubar = child
+        stackview_obj = None
+        for child in root.findChildren(QtCore.QObject):
+            if "StackView" in child.metaObject().className():
+                stackview_obj = child
                 break
 
-        x_pos = 238  # Magic number
-        y_pos = 5  # Magic number
-        if menubar:
-            x_pos = menubar.x() + menubar.width()
-            y_pos = menubar.y() + 5
-
-        self._fptr_menu_widget = FPTRPersistentMenuBar(
-            menu_name=menu_name, x_pos=x_pos, y_pos=y_pos
-        )
-        self._fptr_menu = self._fptr_menu_widget.menu
+        if stackview_obj:
+            stackview_obj.currentItemChanged.connect(
+                self.onStackviewCurrentItemChanged
+            )
 
     ###########################################################################
     # public methods
 
     def destroy(self) -> None:
-        self._fptr_menu_widget.deleteLater()
+        self._menu_tree = {}
 
     def create_menu(self, disabled: bool = False) -> None:
         """Render the entire Shotgun menu.
@@ -160,205 +71,378 @@ class MenuGenerator(object):
         :param disabled: Disabled the sgtk menu, defaults to False
         :type disabled: bool, optional
         """
-        self._fptr_menu.clear()
+        menu = self._make_menu(self._menu_name)
 
         if disabled:
-            self._fptr_menu.addMenu("Sgtk is disabled.")
+            menu["items"].append(self._make_menu("FTPR is disabled."))
+            self._menu_tree = menu
             return
 
-        context_menu = self._add_context_menu()
-
-        self.add_divider(self._fptr_menu)
-
-        # now enumerate all items and create menu objects for them
+        # Enumerate all items and create menu objects for them
         menu_items = []
         for cmd_name, cmd_details in self._engine.commands.items():
-            menu_items.append(AppCommand(cmd_name, self, cmd_details))
+            menu_items.append(AppCommand(cmd_name, cmd_details))
 
-        # sort list of commands in name order
+        # Sort list of commands in name order
         menu_items.sort(key=lambda x: x.name)
 
-        # now add favourites
+        # Add favourites
         for fav in self._engine.get_setting("menu_favourites"):
             app_instance_name = fav["app_instance"]
             menu_name = fav["name"]
 
-            # scan through all menu items
             for cmd in menu_items:
                 if (
                     cmd.get_app_instance_name() == app_instance_name
                     and cmd.name == menu_name
                 ):
-                    cmd.add_command_to_menu(self._fptr_menu)
+                    menu["items"].append(cmd.build_item())
                     cmd.favourite = True
 
-        # add menu divider
-        self.add_divider(self._fptr_menu)
-
-        # now go through all of the menu items.
-        # separate them out into various sections
+        # Separate commands into various sections
         commands_by_app = {}
+        context_menu_items = []
 
         for cmd in menu_items:
             if cmd.get_type() == "context_menu":
-                # context menu!
-                cmd.add_command_to_menu(context_menu)
-
+                context_menu_items.append(cmd)
             else:
-                # normal menu
-                app_name = cmd.get_app_name()
-                if app_name is None:
-                    # un-parented app
-                    app_name = "Other Items"
-                if app_name not in commands_by_app:
-                    commands_by_app[app_name] = []
-                commands_by_app[app_name].append(cmd)
+                app_name = cmd.get_app_name() or "Other Items"
+                commands_by_app.setdefault(app_name, []).append(cmd)
 
-        # now add all apps to main menu
-        self._add_app_menu(commands_by_app)
+        # Add context menu commands into the context sub menu
+        context_menu = self._build_context_menu()
+        for cmd in context_menu_items:
+            context_menu["items"].append(cmd.build_item())
 
-    def add_divider(self, parent_menu: QtWidgets.QMenu) -> QtGui.QAction:
-        """Add a divider to the menu
+        # Add all apps to main menu
+        app_items = self._build_app_menu(commands_by_app)
+        menu["items"].extend(app_items)
+        menu["items"].append(context_menu)
 
-        :param parent_menu: The menu on which to add divider
-        :type parent_menu: QtWidgets.QMenu
-        :return: The divider
-        :rtype: QtGui.QAction
-        """
-        divider = QtGui.QAction(parent_menu)
-        divider.setSeparator(True)
-        parent_menu.addAction(divider)
-        return divider
-
-    def add_sub_menu(
-        self, menu_name: str, parent_menu: QtWidgets.QMenu
-    ) -> QtWidgets.QMenu:
-        """Add a sub menu to the menu
-
-        :param menu_name: The name of the menu
-        :type menu_name: str
-        :param parent_menu: The menu on which to add a sub menu
-        :type parent_menu: QtWidgets.QMenu
-        :return: The created sub menu
-        :rtype: QtWidgets.QMenu
-        """
-        sub_menu = QtWidgets.QMenu(title=menu_name, parent=parent_menu)
-        parent_menu.addMenu(sub_menu)
-        return sub_menu
-
-    def add_menu_item(
-        self,
-        name: str,
-        parent_menu: QtWidgets.QMenu,
-        callback: Callable,
-        properties: dict = None,
-    ) -> QtGui.QAction:
-        """Add a menu item
-
-        :param name: The name of the item
-        :type name: str
-        :param parent_menu: The menu on which to add the item
-        :type parent_menu: QMenu
-        :param callback: The callback to trigger
-        :type callback: function
-        :param properties: Some properties, defaults to None
-        :type properties: dict, optional
-        :return: The created item
-        :rtype: QtGui.QAction
-        """
-        action = QtGui.QAction(name, parent_menu)
-        parent_menu.addAction(action)
-        if callback:
-            action.triggered.connect(Callback(callback))
-
-        if properties:
-            if "tooltip" in properties:
-                action.setTooltip(properties["tooltip"])
-                action.setStatustip(properties["tooltip"])
-            if "enable_callback" in properties:
-                action.setEnabled(properties["enable_callback"]())
-            if "checkable" in properties:
-                action.setCheckable(True)
-                action.setChecked(properties.get("checkable"))
-
-        return action
+        self._menu_tree = menu
 
     ###########################################################################
     # privates methods
 
-    def _add_context_menu(self):
-        """
-        Adds a context menu which displays the current context
-        """
+    @QtCore.Slot()
+    def onStackviewCurrentItemChanged(self):
+        self._inject_flow_menu()
 
+    @QtCore.Slot(object)
+    def onMenuOpened(self, menu):
+        """Slot triggered when the Flow Production Tracking menu is opened.
+
+        Clears the current menu content, rebuilds the menu tree and populates
+        the QML menu with the new items.
+
+        .. note::
+            Sub-menus are not yet fully supported due to a segmentation fault
+            issue. They are currently flattened: only their actions are added,
+            preceded by a separator.
+
+        :param menu: The QML menu object that was opened
+        :type menu: QtQml.QQmlComponent
+        """
+        QtCore.QMetaObject.invokeMethod(
+            menu, "clearMenu", QtCore.Q_ARG("QVariant", [])
+        )
+
+        # Get the menu tree
+        self.create_menu()
+
+        app = QtWidgets.QApplication.instance()
+
+        # For this moment, submenus doesn't works (segfault)
+        for item in self._menu_tree.get("items", []):
+            item_type = item.get("type")
+
+            if item_type == "separator":
+                sep = self._create_separator(app.engine)
+                self._add_menu_item(menu, sep)
+
+            if item_type == "action":
+                action = self._create_menu_item(
+                    app.engine, item.get("name"), item.get("callback")
+                )
+                self._add_menu_item(menu, action)
+
+            if item_type == "menu":
+                # Submenu doesn't work yet
+                sep = self._create_separator(app.engine)
+                self._add_menu_item(menu, sep)
+                for i in item.get("items", []):
+                    if i.get("type") == "action":
+                        action = self._create_menu_item(
+                            app.engine, i.get("name"), i.get("callback")
+                        )
+                        self._add_menu_item(menu, action)
+
+    def _inject_flow_menu(self):
+        """Inject the Flow Production Tracking menu into the Meshroom menu bar.
+
+        Loads the QML menu component from the ``qml/TkMeshroomMenu.qml`` file,
+        attaches it to the existing menu bar found in the main window and sets
+        its title.
+        """
+        app = QtWidgets.QApplication.instance()
+        root_objects = app.engine.rootObjects()
+        main_window = root_objects[0]
+
+        existing_menu_bar = self._find_menubar_recursive(main_window)
+
+        current_dir = os.path.dirname(os.path.realpath(__file__))
+        qml_file = os.path.join(current_dir, "qml/TkMeshroomMenu.qml")
+        component = QtQml.QQmlComponent(
+            app.engine, QtCore.QUrl.fromLocalFile(qml_file)
+        )
+
+        if component.status() != QtQml.QQmlComponent.Ready:
+            print("Erreur QML :", component.errorString())
+            return
+
+        menu = component.create()
+        menu.menuOpened.connect(self.onMenuOpened)
+
+        QtCore.QMetaObject.invokeMethod(
+            menu, "magicAttach", QtCore.Q_ARG("QVariant", existing_menu_bar)
+        )
+
+        menu.setProperty("title", self._menu_name)
+
+    def _find_menubar_recursive(self, item):
+        """Try to find the menubar
+
+        :param item: The item from where to search
+        :type item: object
+        :return: The menu bar object if found, None otherwise
+        :rtype: object
+        """
+        if "MenuBar" in item.metaObject().className():
+            return item
+
+        for child in item.children():
+            res = self._find_menubar_recursive(child)
+            if res:
+                return res
+        return None
+
+    @staticmethod
+    def _add_menu_item(menu, item):
+        """Add an item to a QML menu.
+
+        :param menu: The QML menu to add the item to
+        :type menu: QtQml.QQmlComponent
+        :param item: The QML item to add to the menu
+        :type item: QtQuick.QQuickItem
+        """
+        QtCore.QMetaObject.invokeMethod(
+            menu,
+            "addItem",
+            QtCore.Qt.DirectConnection,
+            QtCore.Q_ARG(QtQuick.QQuickItem, item),
+        )
+
+    @staticmethod
+    def _create_menu_item(engine, text, callback=None):
+        """Create a menu item.
+
+        :param engine: The QML engine used to create the component
+        :type engine: QtQml.QQmlEngine
+        :param text: The text displayed on the menu item
+        :type text: str
+        :param callback: The callback to trigger when the item is clicked, defaults to None
+        :type callback: callable, optional
+        :return: The created menu item QML object
+        :rtype: QtQml.QQmlComponent
+        """
+        component = QtQml.QQmlComponent(engine)
+        component.setData(
+            b"""
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            MenuItem {
+                text: ""
+            }
+        """,
+            QtCore.QUrl(),
+        )
+
+        item = component.create()
+        item.setProperty("text", text)
+        item.setParent(engine)
+
+        if callback:
+            item.triggered.connect(callback)
+
+        return item
+
+    @staticmethod
+    def _create_separator(engine):
+        """Create a menu separator.
+
+        :param engine: The QML engine used to create the component
+        :type engine: QtQml.QQmlEngine
+        :return: The created menu separator QML object
+        :rtype: QtQml.QQmlComponent
+        """
+        component = QtQml.QQmlComponent(engine)
+        component.setData(
+            b"""
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            MenuSeparator {}
+        """,
+            QtCore.QUrl(),
+        )
+
+        separator = component.create()
+        separator.setParent(engine)
+        return separator
+
+    @staticmethod
+    def _create_submenu(engine, title):
+        """Create a sub-menu.
+
+        :param engine: The QML engine used to create the component
+        :type engine: QtQml.QQmlEngine
+        :param title: The title of the sub-menu
+        :type title: str
+        :return: The created sub-menu QML object
+        :rtype: QtQml.QQmlComponent
+        """
+        component = QtQml.QQmlComponent(engine)
+        component.setData(
+            b"""
+            import QtQuick 2.15
+            import QtQuick.Controls 2.15
+            Menu {
+                title: ""
+            }
+        """,
+            QtCore.QUrl(),
+        )
+
+        submenu = component.create()
+        submenu.setProperty("title", title)
+        submenu.setParent(engine)
+
+        return submenu
+
+    def _make_menu(self, name: str, items: list = None) -> dict:
+        """Create a menu dictionary entry.
+
+        :param name: The menu name
+        :type name: str
+        :param items: Initial list of items, defaults to empty list
+        :type items: list, optional
+        :return: The menu dictionary
+        :rtype: dict
+        """
+        return {
+            "type": "menu",
+            "name": name,
+            "items": items if items is not None else [],
+        }
+
+    def _make_separator(self) -> dict:
+        """Create a separator dictionary entry.
+
+        :return: The separator dictionary
+        :rtype: dict
+        """
+        return {"type": "separator"}
+
+    def _make_action(
+        self,
+        name: str,
+        callback: Callable,
+        properties: dict = None,
+    ) -> dict:
+        """Create an action dictionary entry.
+
+        :param name: The action name
+        :type name: str
+        :param callback: The callback to trigger
+        :type callback: Callable
+        :param properties: Some properties, defaults to None
+        :type properties: dict, optional
+        :return: The action dictionary
+        :rtype: dict
+        """
+        return {
+            "type": "action",
+            "name": name,
+            "callback": Callback(callback),
+            "properties": properties or {},
+        }
+
+    def _build_context_menu(self) -> dict:
+        """
+        Builds the context sub menu dictionary.
+
+        :return: The context menu dictionary
+        :rtype: dict
+        """
         ctx = self._engine.context
         ctx_name = str(ctx)
 
-        # create the menu object
-        ctx_menu = self.add_sub_menu(ctx_name, self._fptr_menu)
+        items = [
+            self._make_action(
+                "Jump to Flow Production Tracking",
+                self._jump_to_sg,
+            ),
+        ]
 
-        self.add_divider(ctx_menu)
-
-        self.add_menu_item(
-            "Jump to Flow Production Tracking", ctx_menu, self._jump_to_sg
-        )
-
-        # Add the menu item only when there are some file system locations.
         if ctx.filesystem_locations:
-            self.add_menu_item(
-                "Jump to File System", ctx_menu, self._jump_to_fs
+            items.append(
+                self._make_action("Jump to File System", self._jump_to_fs)
             )
 
-        # divider (apps may register entries below this divider)
-        self.add_divider(ctx_menu)
+        return self._make_menu(ctx_name, items)
 
-        return ctx_menu
+    def _build_app_menu(self, commands_by_app: dict) -> list:
+        """
+        Build the list of app menu items.
 
-    def _add_app_menu(self, commands_by_app):
+        :param commands_by_app: Commands grouped by app name
+        :type commands_by_app: dict
+        :return: List of menu item dictionaries
+        :rtype: list
         """
-        Add all apps to the main menu, process them one by one.
-        """
+        items = []
+
         for app_name in sorted(commands_by_app.keys()):
-            if len(commands_by_app[app_name]) > 1:
-                # more than one menu entry fort his app
-                # make a sub menu and put all items in the sub menu
-                app_menu = self.add_sub_menu(app_name, self._fptr_menu)
+            cmds = commands_by_app[app_name]
 
-                # get the list of menu cmds for this app
-                cmds = commands_by_app[app_name]
-                # make sure it is in alphabetical order
+            if len(cmds) > 1:
+                # More than one entry for this app: create a sub menu
                 cmds.sort(key=lambda x: x.name)
-
-                for cmd in cmds:
-                    cmd.add_command_to_menu(app_menu)
+                sub_menu = self._make_menu(
+                    app_name,
+                    [cmd.build_item() for cmd in cmds],
+                )
+                items.append(sub_menu)
             else:
-                # this app only has a single entry.
-                # display that on the menu
-                cmd_obj = commands_by_app[app_name][0]
+                cmd_obj = cmds[0]
                 if not cmd_obj.favourite:
-                    # skip favourites since they are already on the menu
-                    cmd_obj.add_command_to_menu(self._fptr_menu)
-        self.add_divider(self._fptr_menu)
+                    items.append(cmd_obj.build_item())
+
+        return items
 
     def _jump_to_sg(self):
         """
         Jump to shotgun, launch web browser
-        :param state: The state of the menu item
-        :return: None
         """
         url = self._engine.context.shotgun_url
-        QtWidgets.QDesktopServices.openUrl(QtCore.QUrl(url))
+        sgtk.util.open_url_in_browser(url)
 
     def _jump_to_fs(self):
         """
         Jump from context to File system action.
-        :param state: The state of the menu item
-        :return: None
         """
-        # launch one window for each location on disk
         paths = self._engine.context.filesystem_locations
         for disk_location in paths:
-            # run the app
             if sgtk.util.is_linux():
                 cmd = 'xdg-open "%s"' % disk_location
             elif sgtk.util.is_macos():
@@ -381,29 +465,14 @@ class Callback(object):
 
     def __call__(self, *_):
         """
-        Execute the callback deferred to avoid potential problems with the command resulting in the menu
-        being deleted, e.g. if the context changes resulting in an engine restart! - this was causing a
-        segmentation fault crash on Linux.
-
-        :param _: Accepts any args so that a callback might throw at it.
-        For example a menu callback will pass the menu state. We accept these and ignore them.
+        Execute the callback deferred to avoid potential problems with the
+        command resulting in the menu being deleted.
         """
-        # note that we use a single shot timer instead of cmds.evalDeferred as we were experiencing
-        # odd behaviour when the deferred command presented a modal dialog that then performed a file
-        # operation that resulted in a QMessageBox being shown - the deferred command would then run
-        # a second time, presumably from the event loop of the modal dialog from the first command!
-        #
-        # As the primary purpose of this method is to detach the executing code from the menu invocation,
-        # using a singleShot timer achieves this without the odd behaviour exhibited by evalDeferred.
-
-        # This logic is implemented in the plugin_logic.py Callback class.
-
-        QtCore.QTimer.singleShot(0, self._execute_within_exception_trap)
+        self._execute_within_exception_trap()
 
     def _execute_within_exception_trap(self):
         """
-        Execute the callback and log any exception that gets raised which may otherwise have been
-        swallowed by the deferred execution of the callback.
+        Execute the callback and log any exception that gets raised.
         """
         try:
             self.callback()
@@ -414,24 +483,20 @@ class Callback(object):
             )
 
 
-class AppCommand(Callback):
+class AppCommand(object):
     """
     Wraps around a single command that you get from engine.commands
     """
 
-    def __init__(
-        self, name: str, parent: QtWidgets.QWidget, command_dict: dict
-    ):
+    def __init__(self, name: str, command_dict: dict):
         self.name = name
         self.properties = command_dict["properties"] or {}
         self.favourite = False
-        self._parent = parent
-
-        super(AppCommand, self).__init__(command_dict["callback"])
+        self._callback = command_dict["callback"]
 
     def get_app_name(self) -> Optional[str]:
         """
-        Returns the name of the app that this command belongs to
+        Returns the name of the app that this command belongs to.
         """
         if "app" in self.properties:
             return self.properties["app"].display_name
@@ -450,56 +515,40 @@ class AppCommand(Callback):
 
         for app_instance_name, app_instance_obj in engine.apps.items():
             if app_instance_obj == app_instance:
-                # found our app!
                 return app_instance_name
 
         return None
 
     def get_type(self) -> str:
         """
-        returns the command type. Returns node, custom_pane or default
+        Returns the command type. Returns node, custom_pane or default.
         """
         return self.properties.get("type", "default")
 
-    def add_command_to_menu(self, menu: QtWidgets.QMenu) -> None:
-        """Adds an app command to the menu
-
-        :param menu: The menu on which to add
-        :type menu: QtWidgets.QMenu
+    def build_item(self) -> dict:
         """
-        # create menu sub-tree
-        parent_menu = menu
+        Builds the dictionary representation of this command, handling
+        slash-separated names as nested sub menus.
 
+        :return: A menu item dictionary (action or nested menus)
+        :rtype: dict
+        """
         parts = self.name.split("/")
-        for item_label in parts[:-1]:
-            # see if there is already a sub-menu item
-            sub_menu = self._find_sub_menu_item(parent_menu, item_label)
-            if sub_menu:
-                # already have sub menu
-                parent_menu = sub_menu
-            else:
-                parent_menu = self._parent.add_sub_menu(
-                    item_label, parent_menu
-                )
 
-        self._parent.add_menu_item(
-            parts[-1], parent_menu, self.callback, self.properties
-        )
+        # Build the leaf action
+        action = {
+            "type": "action",
+            "name": parts[-1],
+            "callback": Callback(self._callback),
+            "properties": self.properties,
+        }
 
-    def _find_sub_menu_item(
-        self, menu: QtWidgets.QMenu, label: str
-    ) -> Optional[str]:
-        """
-        Find the 'sub-menu' menu item with the given label
-        """
-        if menu.title() == label:
-            return menu
-        for action in menu.actions():
-            submenu = action.menu()
-            if submenu:
-                if submenu.title() == label:
-                    return submenu
-                found = self._find_sub_menu_item(submenu, label)
-                if found:
-                    return found
-        return None
+        # Wrap in nested menus if the name contains slashes
+        for part in reversed(parts[:-1]):
+            action = {
+                "type": "menu",
+                "name": part,
+                "items": [action],
+            }
+
+        return action
