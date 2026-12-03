@@ -136,9 +136,9 @@ class MeshroomEngine(tank.platform.Engine):
         super(MeshroomEngine, self).__init__(*args, **kwargs)
 
     @property
-    def meshroomVersion(self):
-        rawVersion = meshroom.__version__
-        version = rawVersion.split("+")[0]
+    def meshroom_version(self):
+        raw_version = meshroom.__version__
+        version = raw_version.split("+")[0]
         return version
 
     @property
@@ -169,7 +169,7 @@ class MeshroomEngine(tank.platform.Engine):
             }
         """
 
-        host_info = {"name": "Meshroom", "version": self.meshroomVersion}
+        host_info = {"name": "Meshroom", "version": self.meshroom_version}
         return host_info
 
     @property
