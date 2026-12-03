@@ -136,6 +136,12 @@ class MeshroomEngine(tank.platform.Engine):
         super(MeshroomEngine, self).__init__(*args, **kwargs)
 
     @property
+    def meshroom_version(self):
+        raw_version = meshroom.__version__
+        version = raw_version.split("+")[0]
+        return version
+
+    @property
     def context_change_allowed(self):
         """
         Whether the engine allows a context change without the need for a restart.
@@ -163,7 +169,7 @@ class MeshroomEngine(tank.platform.Engine):
             }
         """
 
-        host_info = {"name": "Meshroom", "version": meshroom.__version__}
+        host_info = {"name": "Meshroom", "version": self.meshroom_version}
         return host_info
 
     @property
